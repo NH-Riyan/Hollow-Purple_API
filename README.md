@@ -48,7 +48,7 @@ uvicorn app.main:app --port 8000 --workers 1
 ```
 Run with **one worker**: all state is in memory.
 
-Optional env: `NW_PROVIDER` (`gemini`/`anthropic`), `NW_GEMINI_MODEL` (default `gemini-2.5-flash`), `NW_MODEL` (default `claude-opus-5-5`), `NW_EFFORT` (default `low`), `NW_COMPILE_BUDGET_S` (default 6.5).
+Optional env: `NW_PROVIDER` (`gemini`/`anthropic`), `NW_GEMINI_MODEL` (comma-separated fallback list, default starts with `gemini-3.5-flash-lite`), `NW_MODEL` (default `claude-opus-5-5`), `NW_EFFORT` (default `low`), `NW_COMPILE_BUDGET_S` (default 7.0), `NW_HEDGE_S` (default 2.5).
 
 ## Tests
 ```
@@ -65,7 +65,7 @@ Python 3.12, FastAPI, uvicorn, Google Gen AI SDK, Anthropic Python SDK, httpx (t
 
 ## AI tools used
 - **Claude Code** (Anthropic) — coding assistant used to write this service.
-- **Google Gemini API** (`gemini-2.5-flash`) — used at runtime to translate English rule texts into rules (Claude API supported as an alternative).
+- **Google Gemini API** (`gemini-3.5-flash-lite`, with other Gemini models as fallbacks) — used at runtime to translate English rule texts into rules (Claude API supported as an alternative). Each compiled rule is checked strictly; a rejected reply is retried with the error fed back, and results are cached by text.
 
 ## Credits
 FastAPI, Starlette, uvicorn, Pydantic, Google Gen AI SDK, Anthropic Python SDK, httpx — all open-source.
