@@ -1,3 +1,13 @@
+---
+title: Hollow Purple API
+emoji: 🟣
+colorFrom: purple
+colorTo: indigo
+sdk: docker
+app_port: 7860
+pinned: false
+---
+
 # Hollow Purple — Night Watch API
 
 Real-time fraud rule engine for **Byte City AI Hackathon, Mission 01 (Night Watch)**, RUET CSE Fest 2K27.
