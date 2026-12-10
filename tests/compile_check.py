@@ -1,5 +1,5 @@
 """Compile the Night 0 rule texts with the real compiler and compare with Rule Language §1.7.
-Needs ANTHROPIC_API_KEY.  Usage: python tests/compile_check.py"""
+Needs GEMINI_API_KEY (or ANTHROPIC_API_KEY).  Usage: python tests/compile_check.py"""
 import asyncio, json, pathlib, sys, time
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 from app.compiler import compile_text

@@ -20,7 +20,7 @@ one decision per event.
 | `app/session.py` | Per-night state: seq ordering with a gap timeout, duplicates (`PAYLOAD_MISMATCH`, `STALE_SEQ`), ledger, holds, analyst verdicts, freezes, the 7-step decision pipeline |
 | `app/features.py` | Every fact and feature of the keyword table, computed from the night's history |
 | `app/rules.py` | Rule evaluator: `all`/`any`/`not`, strict operator typing, priority order, stop flag, default |
-| `app/compiler.py` | English rule text → compiled rule with Claude; checked against the keyword table and cached by text |
+| `app/compiler.py` | English rule text → compiled rule with Gemini (default) or Claude; checked against the keyword table and cached by text |
 
 Key behaviours:
 - Events of one night are processed strictly in `seq` order. A request that arrives early stays open until
@@ -33,12 +33,12 @@ Key behaviours:
 ## Run locally
 ```
 pip install -r requirements.txt
-export ANTHROPIC_API_KEY=...        # needed to compile rule texts
+export GEMINI_API_KEY=...           # needed to compile rule texts (or ANTHROPIC_API_KEY + NW_PROVIDER=anthropic)
 uvicorn app.main:app --port 8000 --workers 1
 ```
 Run with **one worker**: all state is in memory.
 
-Optional env: `NW_MODEL` (default `claude-opus-5-5`), `NW_EFFORT` (default `low`), `NW_COMPILE_BUDGET_S` (default 6.5).
+Optional env: `NW_PROVIDER` (`gemini`/`anthropic`), `NW_GEMINI_MODEL` (default `gemini-2.5-flash`), `NW_MODEL` (default `claude-opus-5-5`), `NW_EFFORT` (default `low`), `NW_COMPILE_BUDGET_S` (default 6.5).
 
 ## Tests
 ```
@@ -48,14 +48,14 @@ python tests/replay.py https://<deployed-url>  # replay Night 0 against a live s
 ```
 
 ## Deploy
-Any always-on host. `Dockerfile`, `Procfile` and `render.yaml` are included. Set `ANTHROPIC_API_KEY`.
+Any always-on host. `Dockerfile`, `Procfile` and `render.yaml` are included. Set `GEMINI_API_KEY` as a secret.
 
 ## Tech stack
-Python 3.12, FastAPI, uvicorn, Anthropic Python SDK, httpx (tests). No database — in-memory state.
+Python 3.12, FastAPI, uvicorn, Google Gen AI SDK, Anthropic Python SDK, httpx (tests). No database — in-memory state.
 
 ## AI tools used
 - **Claude Code** (Anthropic) — coding assistant used to write this service.
-- **Claude API** (`claude-opus-5-5`) — used at runtime to translate English rule texts into rules.
+- **Google Gemini API** (`gemini-2.5-flash`) — used at runtime to translate English rule texts into rules (Claude API supported as an alternative).
 
 ## Credits
-FastAPI, Starlette, uvicorn, Pydantic, Anthropic Python SDK, httpx — all open-source.
+FastAPI, Starlette, uvicorn, Pydantic, Google Gen AI SDK, Anthropic Python SDK, httpx — all open-source.

@@ -1,12 +1,13 @@
-"""English rule text -> compiled rule, using Claude (Rule Language §1.7, §1.8).
+"""English rule text -> compiled rule, using an LLM: Gemini or Claude (Rule Language §1.7, §1.8).
 
 Each rule's text is compiled in its own API call; the calls of one ruleset run
 in parallel and the whole ruleset must finish within COMPILE_BUDGET_S (it
 counts towards the grader's 8 s limit). Results are cached by rule text, so a
 text seen before compiles instantly and always gives the same answer.
 
-Requires ANTHROPIC_API_KEY in the environment. Model: NW_MODEL (default
-claude-opus-5-5), effort: NW_EFFORT (default low).
+Provider: NW_PROVIDER = gemini | anthropic (default: gemini when GEMINI_API_KEY
+is set). Gemini model: NW_GEMINI_MODEL (default gemini-2.5-flash).
+Claude: ANTHROPIC_API_KEY, NW_MODEL (default claude-opus-5-5), NW_EFFORT (low).
 """
 import asyncio
 import json
@@ -19,7 +20,10 @@ from .features import KNOWN_FACTS
 
 log = logging.getLogger("nightwatch")
 
+# Provider: "gemini" or "anthropic". Default: gemini if GEMINI_API_KEY is set.
+PROVIDER = os.environ.get("NW_PROVIDER") or ("gemini" if os.environ.get("GEMINI_API_KEY") else "anthropic")
 MODEL = os.environ.get("NW_MODEL", "claude-opus-5-5")
+GEMINI_MODEL = os.environ.get("NW_GEMINI_MODEL", "gemini-2.5-flash")
 EFFORT = os.environ.get("NW_EFFORT", "low")
 COMPILE_BUDGET_S = float(os.environ.get("NW_COMPILE_BUDGET_S", "6.5"))
 
@@ -164,19 +168,47 @@ def _extract_json(text):
     return json.loads(text[start:end + 1])
 
 
-async def compile_text(text):
-    if text in _cache:
-        return _cache[text]
+_gclient = None
+
+
+async def _ask_gemini(user):
+    global _gclient
+    from google import genai
+    from google.genai import types
+    if _gclient is None:
+        _gclient = genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
+    resp = await _gclient.aio.models.generate_content(
+        model=GEMINI_MODEL,
+        contents=user,
+        config=types.GenerateContentConfig(
+            system_instruction=SYSTEM_PROMPT,
+            temperature=0,
+            response_mime_type="application/json",
+            max_output_tokens=4000,
+            thinking_config=types.ThinkingConfig(thinking_budget=0),
+        ),
+    )
+    return resp.text or ""
+
+
+async def _ask_claude(user):
     resp = await _get_client().messages.create(
         model=MODEL,
         max_tokens=4000,
         system=[{"type": "text", "text": SYSTEM_PROMPT, "cache_control": {"type": "ephemeral"}}],
         output_config={"effort": EFFORT},
-        messages=[{"role": "user", "content": f"Text: {json.dumps(text, ensure_ascii=False)}\nOutput:"}],
+        messages=[{"role": "user", "content": user}],
     )
     if resp.stop_reason == "refusal":
         raise CompileError("model refused")
-    reply = "".join(b.text for b in resp.content if b.type == "text")
+    return "".join(b.text for b in resp.content if b.type == "text")
+
+
+async def compile_text(text):
+    if text in _cache:
+        return _cache[text]
+    user = f"Text: {json.dumps(text, ensure_ascii=False)}\nOutput:"
+    reply = await (_ask_gemini(user) if PROVIDER == "gemini" else _ask_claude(user))
     try:
         compiled = _check(_extract_json(reply))
     except (ValueError, CompileError) as e:
