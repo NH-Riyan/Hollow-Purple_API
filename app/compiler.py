@@ -201,8 +201,8 @@ async def compile_ruleset(ruleset):
         raise
     except asyncio.TimeoutError:
         raise CompileError("compile timed out")
-    except anthropic.APIError as e:
-        raise CompileError(f"API error: {e}")
+    except Exception as e:  # API errors, missing credentials, anything else
+        raise CompileError(f"{type(e).__name__}: {e}")
 
     compiled = []
     for r, c in zip(rules, results):
