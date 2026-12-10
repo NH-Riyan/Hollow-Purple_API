@@ -84,4 +84,5 @@ async def main():
         res.append(check(f"rush approved={approved}", 200, {}, 200, {}) if approved == 16 else check("rush", 0, {}, 200, {}))
         print(f"\n{sum(res)}/{len(res)} passed")
 
-asyncio.run(main())
+if __name__ == "__main__":
+    asyncio.run(main())
