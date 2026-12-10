@@ -25,11 +25,17 @@ log = logging.getLogger("nightwatch")
 # Provider: "gemini" or "anthropic". Default: gemini if GEMINI_API_KEY is set.
 PROVIDER = os.environ.get("NW_PROVIDER") or ("gemini" if os.environ.get("GEMINI_API_KEY") else "anthropic")
 MODEL = os.environ.get("NW_MODEL", "claude-opus-5-5")
-# raced in parallel: the first valid answer wins (the free tier often answers 503)
+# Tried in order. Free-tier limits are per model per day, so a model that
+# reports its quota used up is skipped until the quota resets; a model that is
+# only busy (503) is retried and, after a short head start, a backup is raced.
 GEMINI_MODELS = [m.strip() for m in os.environ.get(
-    "NW_GEMINI_MODEL", "gemini-3.5-flash-lite,gemini-3.6-flash").split(",") if m.strip()]
+    "NW_GEMINI_MODEL",
+    "gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-3.6-flash,gemini-3.7-flash,gemini-3.5-flash",
+).split(",") if m.strip()]
+_exhausted = {}   # model -> monotonic time until which it is skipped
 EFFORT = os.environ.get("NW_EFFORT", "low")
 COMPILE_BUDGET_S = float(os.environ.get("NW_COMPILE_BUDGET_S", "7.0"))
+HEDGE_S = float(os.environ.get("NW_HEDGE_S", "2.5"))
 
 DECISIONS = {"APPROVE", "HOLD", "DECLINE"}
 REASONS = {"ACCOUNT_TAKEOVER", "MULE_ACTIVITY", "SOCIAL_ENGINEERING_SCAM", "CARD_TESTING",
@@ -245,7 +251,11 @@ async def _attempts(text, user, model, deadline, best):
         except Exception as e:  # 503 overload / 429 rate limit / network
             last = f"{model}: {type(e).__name__}: {str(e)[:160]}"
             log.warning("compile API error: %s", last)
-            await asyncio.sleep(0.25)
+            if "RESOURCE_EXHAUSTED" in str(e) or "429" in str(e)[:40]:
+                per_day = "PerDay" in str(e)
+                _exhausted[model] = time.monotonic() + (1800 if per_day else 30)
+                raise CompileError(last)
+            await asyncio.sleep(0.3)
             continue
         try:
             return _check(_extract_json(reply), text)
@@ -264,19 +274,29 @@ async def _attempts(text, user, model, deadline, best):
 
 
 async def compile_text(text):
-    """Compile one rule text, racing the configured models. Raises CompileError."""
+    """Compile one rule text. The first usable model starts at once; if it has
+    not answered after HEDGE_S (or gives up), the next usable model starts too.
+    The first valid rule wins. Raises CompileError."""
     if text in _cache:
         return _cache[text]
     deadline = time.monotonic() + COMPILE_BUDGET_S - 0.3
     user = f"Text: {json.dumps(text, ensure_ascii=False)}\nOutput:"
-    models = GEMINI_MODELS if PROVIDER == "gemini" else [MODEL]
-    best = []
-    tasks = [asyncio.create_task(_attempts(text, user, m, deadline, best)) for m in models]
-    errors = []
+    if PROVIDER == "gemini":
+        now = time.monotonic()
+        models = [m for m in GEMINI_MODELS if _exhausted.get(m, 0) < now] or GEMINI_MODELS[:1]
+    else:
+        models = [MODEL]
+    best, errors, tasks = [], [], []
+    queue = list(models)
     try:
-        pending = set(tasks)
-        while pending:
-            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+        pending = set()
+        while (queue or pending) and time.monotonic() < deadline:
+            if queue and (not pending or len(tasks) < 2):
+                t = asyncio.create_task(_attempts(text, user, queue.pop(0), deadline, best))
+                tasks.append(t)
+                pending.add(t)
+            wait = HEDGE_S if queue and len(tasks) < 2 else max(0.05, deadline - time.monotonic())
+            done, pending = await asyncio.wait(pending, timeout=wait, return_when=asyncio.FIRST_COMPLETED)
             for t in done:
                 if t.exception() is None:
                     _cache[text] = t.result()
@@ -289,7 +309,7 @@ async def compile_text(text):
         log.warning("using best-effort compile for %r", text[:80])
         _cache[text] = best[0]
         return best[0]
-    raise CompileError("; ".join(errors) or "compile failed")
+    raise CompileError("; ".join(errors) or "compile timed out")
 
 
 async def compile_ruleset(ruleset):
