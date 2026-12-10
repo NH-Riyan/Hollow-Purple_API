@@ -120,8 +120,11 @@ def evaluate(ruleset, get_fact):
         return d.get("decision", "APPROVE"), [d.get("reason", "NONE")], [], False
 
     decision = max((r["then"]["decision"] for r in matched), key=lambda d: SEVERITY.get(d, 0))
+    # only rules that gave the winning decision contribute reasons (organiser clarification)
     reasons = []
     for r in matched:
+        if r["then"]["decision"] != decision:
+            continue
         reason = r["then"].get("reason", "NONE")
         if reason != "NONE" and reason not in reasons:
             reasons.append(reason)

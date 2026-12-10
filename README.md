@@ -27,8 +27,8 @@ Key behaviours:
   its turn; a missing seq is given up after `gap_timeout_ms`, and a late copy then gets `409 STALE_SEQ`.
 - A duplicate gets exactly the stored first response.
 - A night is processed by one task at a time (per-night lock), so concurrent requests can never overdraw an account.
-- When several rules match, the strictest decision wins (DECLINE > HOLD > APPROVE); `reason_codes` lists the
-  matched rules' reasons in evaluation order.
+- When several rules match, the strictest decision wins (DECLINE > HOLD > APPROVE); `reason_codes` lists, in
+  evaluation order, the reasons of the matched rules whose decision is the winning one.
 
 ## Run locally
 ```
