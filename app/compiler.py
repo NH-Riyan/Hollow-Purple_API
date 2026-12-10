@@ -30,12 +30,14 @@ MODEL = os.environ.get("NW_MODEL", "claude-opus-5-5")
 # only busy (503) is retried and, after a short head start, a backup is raced.
 GEMINI_MODELS = [m.strip() for m in os.environ.get(
     "NW_GEMINI_MODEL",
-    "gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-3.6-flash,gemini-3.7-flash,gemini-3.5-flash",
+    # flash-lite twice: the hedge is a second flash-lite request (the others are often busy/capped)
+    "gemini-3.5-flash-lite,gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-3.6-flash,gemini-3.7-flash,gemini-3.5-flash",
 ).split(",") if m.strip()]
 _exhausted = {}   # model -> monotonic time until which it is skipped
 EFFORT = os.environ.get("NW_EFFORT", "low")
 COMPILE_BUDGET_S = float(os.environ.get("NW_COMPILE_BUDGET_S", "7.0"))
-HEDGE_S = float(os.environ.get("NW_HEDGE_S", "2.5"))
+HEDGE_S = float(os.environ.get("NW_HEDGE_S", "2.0"))
+CALL_TIMEOUT_S = float(os.environ.get("NW_CALL_TIMEOUT_S", "3.5"))   # one API call; a hung call is retried
 
 DECISIONS = {"APPROVE", "HOLD", "DECLINE"}
 REASONS = {"ACCOUNT_TAKEOVER", "MULE_ACTIVITY", "SOCIAL_ENGINEERING_SCAM", "CARD_TESTING",
@@ -272,9 +274,11 @@ async def _attempts(text, user, model, deadline, best):
     while time.monotonic() < deadline - 0.4:
         try:
             ask = _ask_gemini(prompt, model) if PROVIDER == "gemini" else _ask_claude(prompt)
-            reply = await asyncio.wait_for(ask, deadline - time.monotonic())
+            reply = await asyncio.wait_for(ask, min(CALL_TIMEOUT_S, deadline - time.monotonic()))
         except asyncio.TimeoutError:
-            raise CompileError(f"{model}: timed out")
+            last = f"{model}: call timed out"
+            log.warning("compile API call timed out: %s", model)
+            continue
         except Exception as e:  # 503 overload / 429 rate limit / network
             last = f"{model}: {type(e).__name__}: {str(e)[:160]}"
             log.warning("compile API error: %s", last)
