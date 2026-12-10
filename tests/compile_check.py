@@ -2,6 +2,13 @@
 Needs GEMINI_API_KEY (or ANTHROPIC_API_KEY).  Usage: python tests/compile_check.py"""
 import asyncio, json, pathlib, sys, time
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+import os
+_env = pathlib.Path(__file__).resolve().parents[1] / ".env"   # local only, gitignored
+if _env.exists():
+    for line in _env.read_text(encoding="utf-8").splitlines():
+        if "=" in line and not line.lstrip().startswith("#"):
+            k, v = line.split("=", 1)
+            os.environ.setdefault(k.strip(), v.strip().strip('"'))
 from app.compiler import compile_text
 from tests.test_core import R_ATO_02, R_ATO_03  # noqa: E402  (reference translations)
 

@@ -6,11 +6,13 @@ counts towards the grader's 8 s limit). Results are cached by rule text, so a
 text seen before compiles instantly and always gives the same answer.
 
 Provider: NW_PROVIDER = gemini | anthropic (default: gemini when GEMINI_API_KEY
-is set). Gemini model: NW_GEMINI_MODEL (default gemini-2.5-flash).
+is set). Gemini models: NW_GEMINI_MODEL, comma-separated fallback list.
 Claude: ANTHROPIC_API_KEY, NW_MODEL (default claude-opus-5-5), NW_EFFORT (low).
 """
 import asyncio
 import json
+import re
+import time
 import logging
 import os
 
@@ -23,7 +25,9 @@ log = logging.getLogger("nightwatch")
 # Provider: "gemini" or "anthropic". Default: gemini if GEMINI_API_KEY is set.
 PROVIDER = os.environ.get("NW_PROVIDER") or ("gemini" if os.environ.get("GEMINI_API_KEY") else "anthropic")
 MODEL = os.environ.get("NW_MODEL", "claude-opus-5-5")
-GEMINI_MODEL = os.environ.get("NW_GEMINI_MODEL", "gemini-2.5-flash")
+# tried in order: on an API error (rate limit, overload) the next model is used
+GEMINI_MODELS = [m.strip() for m in os.environ.get(
+    "NW_GEMINI_MODEL", "gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-3.5-flash").split(",") if m.strip()]
 EFFORT = os.environ.get("NW_EFFORT", "low")
 COMPILE_BUDGET_S = float(os.environ.get("NW_COMPILE_BUDGET_S", "6.5"))
 
@@ -105,6 +109,7 @@ f.tr_max_60m — largest amount among earlier transfers of the same account in t
 
 Pick the keyword whose meaning fits EXACTLY (kind of events, key: account vs customer vs card vs device vs payee, window, current included or not). Windowed features only exist for the windows listed. If the text mentions something no keyword defines (a risk score, an undefined window, etc.), use the fact name "undefined.<short_name>" — never approximate it with another keyword.
 Translate literally: every part said, nothing added, no extra checks of your own.
+Structure: a condition is exactly one of {"all":[...]}, {"any":[...]}, {"not":{...}} or a leaf {"fact","op","value"} — never mix keys in one object. "X unless Y" means {"all":[X,{"not":Y}]}.
 
 EXAMPLE
 Text: "If the customer's SIM was swapped 60 minutes ago or less, and it's a transfer to a payee they have never paid before, and on top of both of those either the amount is 50000 Taka or more or the account has already sent 1 or more outgoing payments (transfers, MFS cash-outs, card payments or bill payments) in the 10 minutes before this one, then decline it as an account takeover, freeze the account, and don't check any further rules."
@@ -130,28 +135,51 @@ def _check_cond(c, depth=0):
         raise CompileError("bad condition")
     if "all" in c or "any" in c:
         key = "all" if "all" in c else "any"
-        if not isinstance(c[key], list):
+        if set(c) != {key} or not isinstance(c[key], list) or not c[key]:
             raise CompileError("bad group")
         for x in c[key]:
             _check_cond(x, depth + 1)
         return
     if "not" in c:
+        if set(c) != {"not"}:
+            raise CompileError("'not' must be alone in its object")
         _check_cond(c["not"], depth + 1)
         return
-    if not isinstance(c.get("fact"), str) or c.get("op") not in OPS:
+    if not isinstance(c.get("fact"), str) or c.get("op") not in OPS or not set(c) <= {"fact", "op", "value"}:
         raise CompileError(f"bad leaf {c}")
     f = c["fact"]
     if not (f.startswith("event.") or f in KNOWN_FACTS or f.startswith("undefined.")):
-        # an unknown name reads as missing, which is the defined behaviour
-        log.warning("compiler produced unknown fact %s", f)
+        raise CompileError(f"unknown fact {f}; use a listed keyword or undefined.<name>")
     if c["op"] in ("in", "not_in", "contains_any") and not isinstance(c.get("value"), list):
         raise CompileError("list operator needs a list")
 
 
-def _check(rule):
-    if not isinstance(rule, dict):
-        raise CompileError("not an object")
+def _facts(c):
+    if isinstance(c, dict):
+        if "fact" in c:
+            yield c["fact"]
+        for k in ("all", "any"):
+            for x in c.get(k) or []:
+                yield from _facts(x)
+        if "not" in c:
+            yield from _facts(c["not"])
+
+
+class _WindowMismatch(CompileError):
+    pass
+
+
+def _check(rule, text=""):
+    if not isinstance(rule, dict) or not set(rule) <= {"when", "then", "stop"}:
+        raise CompileError("output must be exactly {when, then, stop}")
     _check_cond(rule.get("when"))
+    # a windowed keyword must use a window the text actually mentions
+    nums = set(re.findall(r"\d+", text))
+    for f in _facts(rule["when"]):
+        for w in re.findall(r"_(\d+)m(?:_|$)", f):
+            if text and w not in nums:
+                raise _WindowMismatch(f"{f} uses a {w}-minute window the text never mentions",
+                                      {"when": rule["when"], "then": rule.get("then"), "stop": rule.get("stop")})
     then = rule.get("then")
     if not isinstance(then, dict) or then.get("decision") not in DECISIONS or then.get("reason") not in REASONS:
         raise CompileError("bad outcome")
@@ -171,21 +199,20 @@ def _extract_json(text):
 _gclient = None
 
 
-async def _ask_gemini(user):
+async def _ask_gemini(user, model):
     global _gclient
     from google import genai
     from google.genai import types
     if _gclient is None:
         _gclient = genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
     resp = await _gclient.aio.models.generate_content(
-        model=GEMINI_MODEL,
+        model=model,
         contents=user,
         config=types.GenerateContentConfig(
             system_instruction=SYSTEM_PROMPT,
             temperature=0,
             response_mime_type="application/json",
             max_output_tokens=4000,
-            thinking_config=types.ThinkingConfig(thinking_budget=0),
         ),
     )
     return resp.text or ""
@@ -205,16 +232,49 @@ async def _ask_claude(user):
 
 
 async def compile_text(text):
+    """Compile one rule text. While time is left: on an API error (rate limit,
+    overload) try the next model in round-robin; on a rejected reply retry with
+    the error fed back. Raises CompileError."""
     if text in _cache:
         return _cache[text]
+    deadline = time.monotonic() + COMPILE_BUDGET_S - 0.3
     user = f"Text: {json.dumps(text, ensure_ascii=False)}\nOutput:"
-    reply = await (_ask_gemini(user) if PROVIDER == "gemini" else _ask_claude(user))
-    try:
-        compiled = _check(_extract_json(reply))
-    except (ValueError, CompileError) as e:
-        raise CompileError(f"bad reply: {e}: {reply[:300]}")
-    _cache[text] = compiled
-    return compiled
+    models = GEMINI_MODELS if PROVIDER == "gemini" else [MODEL]
+    n, last, prompt, best = 0, "no attempt", user, None
+    while time.monotonic() < deadline - 0.4:
+        model = models[n % len(models)]
+        try:
+            ask = _ask_gemini(prompt, model) if PROVIDER == "gemini" else _ask_claude(prompt)
+            reply = await asyncio.wait_for(ask, deadline - time.monotonic())
+        except asyncio.TimeoutError:
+            last = "timed out"
+            break
+        except Exception as e:  # rate limit / overload / unavailable model
+            last = f"{model}: {type(e).__name__}: {str(e)[:200]}"
+            log.warning("compile API error: %s", last)
+            n += 1
+            await asyncio.sleep(0.15)
+            continue
+        try:
+            compiled = _check(_extract_json(reply), text)
+        except (ValueError, CompileError) as e:
+            if isinstance(e, _WindowMismatch):
+                try:
+                    best = _check(e.args[1])  # structurally fine; keep as last resort
+                except CompileError:
+                    pass
+            last = f"bad reply: {e.args[0] if e.args else e}: {reply[:300]}"
+            log.warning("compile check failed, retrying: %s", last)
+            prompt = (f"{user}\n\nYour previous output was rejected: {e.args[0] if e.args else e}\n"
+                      f"Previous output: {reply[:1500]}\nGive the corrected JSON only.")
+            continue
+        _cache[text] = compiled
+        return compiled
+    if best is not None:
+        log.warning("using best-effort compile for %r", text[:80])
+        _cache[text] = best
+        return best
+    raise CompileError(last)
 
 
 async def compile_ruleset(ruleset):
