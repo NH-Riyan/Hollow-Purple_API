@@ -349,6 +349,31 @@ async def compile_text(text):
     raise CompileError("; ".join(errors) or "compile timed out")
 
 
+_warming = set()
+
+
+def _warm_later(texts):
+    """After a failed compile (the 422 is already decided), keep compiling the
+    texts in the background so the same text compiles instantly next time.
+    Only fills the cache; never changes a response that was sent."""
+    async def warm(text):
+        try:
+            for _ in range(4):
+                if text in _cache:
+                    return
+                try:
+                    await compile_text(text)
+                    return
+                except Exception:
+                    await asyncio.sleep(3)
+        finally:
+            _warming.discard(text)
+    for t in texts:
+        if t not in _cache and t not in _warming:
+            _warming.add(t)
+            asyncio.create_task(warm(t))
+
+
 def _check_ruleset(ruleset):
     if not isinstance(ruleset, dict):
         raise CompileError("ruleset must be an object")
@@ -379,15 +404,15 @@ async def compile_ruleset(ruleset):
     try:
         if live:
             await asyncio.wait_for(asyncio.gather(*live), COMPILE_BUDGET_S)
-    except CompileError:
-        raise
-    except asyncio.TimeoutError:
-        raise CompileError("compile timed out")
-    except Exception as e:  # API errors, missing credentials, anything else
-        raise CompileError(f"{type(e).__name__}: {e}")
-    finally:
+    except Exception as e:
         for t in live:
             t.cancel()   # stop the other rules' API calls once one has failed
+        _warm_later([r["text"] for r in rules if r.get("enabled", True)])
+        if isinstance(e, CompileError):
+            raise
+        if isinstance(e, asyncio.TimeoutError):
+            raise CompileError("compile timed out")
+        raise CompileError(f"{type(e).__name__}: {e}")  # API errors, missing credentials, anything else
     results = [t.result() if t is not None else None for t in tasks]
 
     compiled = []
