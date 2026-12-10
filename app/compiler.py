@@ -25,11 +25,11 @@ log = logging.getLogger("nightwatch")
 # Provider: "gemini" or "anthropic". Default: gemini if GEMINI_API_KEY is set.
 PROVIDER = os.environ.get("NW_PROVIDER") or ("gemini" if os.environ.get("GEMINI_API_KEY") else "anthropic")
 MODEL = os.environ.get("NW_MODEL", "claude-opus-5-5")
-# tried in order: on an API error (rate limit, overload) the next model is used
+# raced in parallel: the first valid answer wins (the free tier often answers 503)
 GEMINI_MODELS = [m.strip() for m in os.environ.get(
-    "NW_GEMINI_MODEL", "gemini-3.5-flash-lite,gemini-3.1-flash-lite,gemini-3.5-flash").split(",") if m.strip()]
+    "NW_GEMINI_MODEL", "gemini-3.5-flash-lite,gemini-3.6-flash").split(",") if m.strip()]
 EFFORT = os.environ.get("NW_EFFORT", "low")
-COMPILE_BUDGET_S = float(os.environ.get("NW_COMPILE_BUDGET_S", "6.5"))
+COMPILE_BUDGET_S = float(os.environ.get("NW_COMPILE_BUDGET_S", "7.0"))
 
 DECISIONS = {"APPROVE", "HOLD", "DECLINE"}
 REASONS = {"ACCOUNT_TAKEOVER", "MULE_ACTIVITY", "SOCIAL_ENGINEERING_SCAM", "CARD_TESTING",
@@ -231,50 +231,65 @@ async def _ask_claude(user):
     return "".join(b.text for b in resp.content if b.type == "text")
 
 
+async def _attempts(text, user, model, deadline, best):
+    """Keep asking one model until it gives a valid rule or time runs out.
+    A busy/rate-limited reply is retried after a short pause; a rejected reply
+    is retried with the error fed back."""
+    prompt, last = user, "no attempt"
+    while time.monotonic() < deadline - 0.4:
+        try:
+            ask = _ask_gemini(prompt, model) if PROVIDER == "gemini" else _ask_claude(prompt)
+            reply = await asyncio.wait_for(ask, deadline - time.monotonic())
+        except asyncio.TimeoutError:
+            raise CompileError(f"{model}: timed out")
+        except Exception as e:  # 503 overload / 429 rate limit / network
+            last = f"{model}: {type(e).__name__}: {str(e)[:160]}"
+            log.warning("compile API error: %s", last)
+            await asyncio.sleep(0.25)
+            continue
+        try:
+            return _check(_extract_json(reply), text)
+        except (ValueError, CompileError) as e:
+            msg = e.args[0] if e.args else str(e)
+            if isinstance(e, _WindowMismatch):
+                try:
+                    best.append(_check(e.args[1]))  # structurally fine; last resort
+                except CompileError:
+                    pass
+            last = f"{model}: bad reply: {msg}: {reply[:200]}"
+            log.warning("compile check failed, retrying: %s", last)
+            prompt = (f"{user}\n\nYour previous output was rejected: {msg}\n"
+                      f"Previous output: {reply[:1500]}\nGive the corrected JSON only.")
+    raise CompileError(last)
+
+
 async def compile_text(text):
-    """Compile one rule text. While time is left: on an API error (rate limit,
-    overload) try the next model in round-robin; on a rejected reply retry with
-    the error fed back. Raises CompileError."""
+    """Compile one rule text, racing the configured models. Raises CompileError."""
     if text in _cache:
         return _cache[text]
     deadline = time.monotonic() + COMPILE_BUDGET_S - 0.3
     user = f"Text: {json.dumps(text, ensure_ascii=False)}\nOutput:"
     models = GEMINI_MODELS if PROVIDER == "gemini" else [MODEL]
-    n, last, prompt, best = 0, "no attempt", user, None
-    while time.monotonic() < deadline - 0.4:
-        model = models[n % len(models)]
-        try:
-            ask = _ask_gemini(prompt, model) if PROVIDER == "gemini" else _ask_claude(prompt)
-            reply = await asyncio.wait_for(ask, deadline - time.monotonic())
-        except asyncio.TimeoutError:
-            last = "timed out"
-            break
-        except Exception as e:  # rate limit / overload / unavailable model
-            last = f"{model}: {type(e).__name__}: {str(e)[:200]}"
-            log.warning("compile API error: %s", last)
-            n += 1
-            await asyncio.sleep(0.15)
-            continue
-        try:
-            compiled = _check(_extract_json(reply), text)
-        except (ValueError, CompileError) as e:
-            if isinstance(e, _WindowMismatch):
-                try:
-                    best = _check(e.args[1])  # structurally fine; keep as last resort
-                except CompileError:
-                    pass
-            last = f"bad reply: {e.args[0] if e.args else e}: {reply[:300]}"
-            log.warning("compile check failed, retrying: %s", last)
-            prompt = (f"{user}\n\nYour previous output was rejected: {e.args[0] if e.args else e}\n"
-                      f"Previous output: {reply[:1500]}\nGive the corrected JSON only.")
-            continue
-        _cache[text] = compiled
-        return compiled
-    if best is not None:
+    best = []
+    tasks = [asyncio.create_task(_attempts(text, user, m, deadline, best)) for m in models]
+    errors = []
+    try:
+        pending = set(tasks)
+        while pending:
+            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            for t in done:
+                if t.exception() is None:
+                    _cache[text] = t.result()
+                    return t.result()
+                errors.append(str(t.exception()))
+    finally:
+        for t in tasks:
+            t.cancel()
+    if best:
         log.warning("using best-effort compile for %r", text[:80])
-        _cache[text] = best
-        return best
-    raise CompileError(last)
+        _cache[text] = best[0]
+        return best[0]
+    raise CompileError("; ".join(errors) or "compile failed")
 
 
 async def compile_ruleset(ruleset):
