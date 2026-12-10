@@ -141,7 +141,7 @@ def _check_cond(c, depth=0):
         raise CompileError("bad condition")
     if "all" in c or "any" in c:
         key = "all" if "all" in c else "any"
-        if set(c) != {key} or not isinstance(c[key], list) or not c[key]:
+        if set(c) != {key} or not isinstance(c[key], list):
             raise CompileError("bad group")
         for x in c[key]:
             _check_cond(x, depth + 1)
@@ -151,7 +151,8 @@ def _check_cond(c, depth=0):
             raise CompileError("'not' must be alone in its object")
         _check_cond(c["not"], depth + 1)
         return
-    if not isinstance(c.get("fact"), str) or c.get("op") not in OPS or not set(c) <= {"fact", "op", "value"}:
+    if (not isinstance(c.get("fact"), str) or not isinstance(c.get("op"), str) or c["op"] not in OPS
+            or not set(c) <= {"fact", "op", "value"}):
         raise CompileError(f"bad leaf {c}")
     f = c["fact"]
     if not (f.startswith("event.") or f in KNOWN_FACTS or f.startswith("undefined.")):
@@ -171,6 +172,30 @@ def _facts(c):
             yield from _facts(c["not"])
 
 
+_WORDS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8,
+          "nine": 9, "ten": 10, "eleven": 11, "twelve": 12, "fifteen": 15, "twenty": 20, "thirty": 30,
+          "forty": 40, "forty-five": 45, "sixty": 60, "ninety": 90, "a": 1, "an": 1}
+
+
+def _window_numbers(text):
+    """Every minute count the text can mean: plain numbers, number words,
+    hours and days converted to minutes, "half an hour"."""
+    low = text.lower()
+    nums = {int(n) for n in re.findall(r"\d+", low)}
+    nums |= {v for w, v in _WORDS.items() if len(w) > 2 and re.search(rf"\b{w}\b", low)}
+    for n, unit in re.findall(r"\b(\d+|[a-z-]+)\s+(hours?|days?)\b", low):
+        k = int(n) if n.isdigit() else _WORDS.get(n)
+        if k:
+            nums.add(k * (60 if unit.startswith("hour") else 1440))
+    if re.search(r"\bhour\b", low):
+        nums.add(60)
+    if "half an hour" in low or "half hour" in low:
+        nums.add(30)
+    if re.search(r"\bday\b", low):
+        nums.add(1440)
+    return {str(n) for n in nums}
+
+
 class _WindowMismatch(CompileError):
     pass
 
@@ -180,14 +205,16 @@ def _check(rule, text=""):
         raise CompileError("output must be exactly {when, then, stop}")
     _check_cond(rule.get("when"))
     # a windowed keyword must use a window the text actually mentions
-    nums = set(re.findall(r"\d+", text))
+    nums = _window_numbers(text)
     for f in _facts(rule["when"]):
         for w in re.findall(r"_(\d+)m(?:_|$)", f):
             if text and w not in nums:
                 raise _WindowMismatch(f"{f} uses a {w}-minute window the text never mentions",
                                       {"when": rule["when"], "then": rule.get("then"), "stop": rule.get("stop")})
     then = rule.get("then")
-    if not isinstance(then, dict) or then.get("decision") not in DECISIONS or then.get("reason") not in REASONS:
+    if (not isinstance(then, dict) or not isinstance(then.get("decision"), str)
+            or not isinstance(then.get("reason"), str)
+            or then["decision"] not in DECISIONS or then["reason"] not in REASONS):
         raise CompileError("bad outcome")
     then["freeze"] = bool(then.get("freeze")) and then["decision"] == "DECLINE"
     if not isinstance(rule.get("stop"), bool):
@@ -255,12 +282,16 @@ async def _attempts(text, user, model, deadline, best):
                 per_day = "PerDay" in str(e)
                 _exhausted[model] = time.monotonic() + (1800 if per_day else 30)
                 raise CompileError(last)
+            code = getattr(e, "code", None) or getattr(e, "status_code", None)
+            if (isinstance(code, int) and 400 <= code < 500 and code != 408) or isinstance(e, (TypeError, ValueError)):
+                _exhausted[model] = time.monotonic() + 600   # won't succeed: bad model name, key, request
+                raise CompileError(last)
             await asyncio.sleep(0.3)
             continue
         try:
             return _check(_extract_json(reply), text)
-        except (ValueError, CompileError) as e:
-            msg = e.args[0] if e.args else str(e)
+        except (ValueError, TypeError, CompileError) as e:
+            msg = (e.args[0] if e.args else str(e)) if isinstance(e, CompileError) else f"invalid JSON: {e}"
             if isinstance(e, _WindowMismatch):
                 try:
                     best.append(_check(e.args[1]))  # structurally fine; last resort
@@ -290,12 +321,18 @@ async def compile_text(text):
     queue = list(models)
     try:
         pending = set()
+        next_start = time.monotonic()   # a second model may start after HEDGE_S
         while (queue or pending) and time.monotonic() < deadline:
-            if queue and (not pending or len(tasks) < 2):
+            now = time.monotonic()
+            if queue and len(pending) < 2 and (not pending or now >= next_start):
                 t = asyncio.create_task(_attempts(text, user, queue.pop(0), deadline, best))
                 tasks.append(t)
                 pending.add(t)
-            wait = HEDGE_S if queue and len(tasks) < 2 else max(0.05, deadline - time.monotonic())
+                next_start = now + HEDGE_S
+            if queue and len(pending) < 2:
+                wait = max(0.05, next_start - time.monotonic())
+            else:
+                wait = max(0.05, deadline - time.monotonic())
             done, pending = await asyncio.wait(pending, timeout=wait, return_when=asyncio.FIRST_COMPLETED)
             for t in done:
                 if t.exception() is None:
@@ -312,24 +349,46 @@ async def compile_text(text):
     raise CompileError("; ".join(errors) or "compile timed out")
 
 
+def _check_ruleset(ruleset):
+    if not isinstance(ruleset, dict):
+        raise CompileError("ruleset must be an object")
+    rules = ruleset.get("rules", [])
+    if not isinstance(rules, list):
+        raise CompileError("rules must be a list")
+    for r in rules:
+        if (not isinstance(r, dict) or not isinstance(r.get("id"), str)
+                or not isinstance(r.get("text"), str) or not r["text"].strip()):
+            raise CompileError("each rule needs a string id and a non-empty text")
+        p = r.get("priority", 0)
+        if isinstance(p, bool) or not isinstance(p, int):
+            raise CompileError(f"rule {r['id']}: priority must be an integer")
+        if not isinstance(r.get("enabled", True), bool):
+            raise CompileError(f"rule {r['id']}: enabled must be true/false")
+    d = ruleset.get("default", {"decision": "APPROVE", "reason": "NONE"})
+    if (not isinstance(d, dict) or not isinstance(d.get("decision"), str) or not isinstance(d.get("reason"), str)
+            or d["decision"] not in DECISIONS or d["reason"] not in REASONS):
+        raise CompileError("bad default outcome")
+    return rules, d
+
+
 async def compile_ruleset(ruleset):
     """Compile a ruleset JSON (Rule Language §1.1). Raises CompileError."""
-    rules = ruleset.get("rules") or []
-    default = ruleset.get("default") or {"decision": "APPROVE", "reason": "NONE"}
-
-    async def one(r):
-        if not r.get("enabled", True):
-            return None  # disabled rules are skipped completely; no need to compile
-        return await compile_text(r.get("text", ""))
-
+    rules, default = _check_ruleset(ruleset)
+    tasks = [asyncio.create_task(compile_text(r["text"])) if r.get("enabled", True) else None for r in rules]
+    live = [t for t in tasks if t is not None]
     try:
-        results = await asyncio.wait_for(asyncio.gather(*(one(r) for r in rules)), COMPILE_BUDGET_S)
+        if live:
+            await asyncio.wait_for(asyncio.gather(*live), COMPILE_BUDGET_S)
     except CompileError:
         raise
     except asyncio.TimeoutError:
         raise CompileError("compile timed out")
     except Exception as e:  # API errors, missing credentials, anything else
         raise CompileError(f"{type(e).__name__}: {e}")
+    finally:
+        for t in live:
+            t.cancel()   # stop the other rules' API calls once one has failed
+    results = [t.result() if t is not None else None for t in tasks]
 
     compiled = []
     for r, c in zip(rules, results):

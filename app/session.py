@@ -59,6 +59,7 @@ class Night:
         self.fraud_payees = set()
         self.lock = asyncio.Lock()
         self.gap_task = None
+        self.gap_for = None        # the missing seq the gap timer is counting for
         self.ended = False
 
     # ---------------------------------------------------------------- ordering
@@ -90,14 +91,20 @@ class Night:
                 self.gap_task.cancel()
             self.gap_task = None
             return
+        # each missing seq gets its own full gap_timeout, counted from when it
+        # became the first hole with events waiting behind it
+        if self.gap_task is not None and not self.gap_task.done() and self.gap_for != self.next_seq:
+            self.gap_task.cancel()
+            self.gap_task = None
         if self.gap_task is None or self.gap_task.done():
-            self.gap_task = asyncio.create_task(self._gap_timeout())
+            self.gap_for = self.next_seq
+            self.gap_task = asyncio.create_task(self._gap_timeout(self.next_seq))
 
-    async def _gap_timeout(self):
+    async def _gap_timeout(self, hole):
         await asyncio.sleep(self.gap_s)
         async with self.lock:
             waiting = [s for s, p in self.pending.items() if not p.started]
-            if not waiting or self.next_seq in self.pending:
+            if not waiting or self.next_seq in self.pending or self.next_seq != hole:
                 return
             target = min(waiting)
             for s in range(self.next_seq, target):

@@ -24,7 +24,7 @@ async def decide(request: Request):
     raw = await request.body()
     try:
         body = json.loads(raw)
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, UnicodeDecodeError, RecursionError):
         return JSONResponse({"error": "MALFORMED_JSON"}, status_code=400)
     if not isinstance(body, dict):
         return JSONResponse({"error": "MALFORMED_JSON"}, status_code=400)
