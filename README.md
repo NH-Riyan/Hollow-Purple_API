@@ -1,13 +1,3 @@
----
-title: Hollow Purple API
-emoji: 🟣
-colorFrom: purple
-colorTo: indigo
-sdk: docker
-app_port: 7860
-pinned: false
----
-
 # Hollow Purple — Night Watch API
 
 Real-time fraud rule engine for **Byte City AI Hackathon, Mission 01 (Night Watch)**, RUET CSE Fest 2K27.
@@ -58,7 +48,8 @@ python tests/replay.py https://<deployed-url>  # replay Night 0 against a live s
 ```
 
 ## Deploy
-Any always-on host. `Dockerfile`, `Procfile` and `render.yaml` are included. Set `GEMINI_API_KEY` as a secret.
+Deployed on **Render** (`render.yaml`, Python runtime): https://hollow-purple-api.onrender.com. Set `GEMINI_API_KEY` as a secret.
+`Procfile` and a `Dockerfile` are also included for other hosts.
 
 ## Tech stack
 Python 3.12, FastAPI, uvicorn, Google Gen AI SDK, Anthropic Python SDK, httpx (tests). No database — in-memory state.
