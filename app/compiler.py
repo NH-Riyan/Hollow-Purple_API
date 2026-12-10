@@ -304,10 +304,26 @@ async def _attempts(text, user, model, deadline, best):
     raise CompileError(last)
 
 
+_inflight = {}   # rule text -> task already compiling it
+
+
 async def compile_text(text):
-    """Compile one rule text. The first usable model starts at once; if it has
-    not answered after HEDGE_S (or gives up), the next usable model starts too.
-    The first valid rule wins. Raises CompileError."""
+    """Compile one rule text; identical texts compiling at the same time share
+    one compile (one set of API calls). Raises CompileError."""
+    if text in _cache:
+        return _cache[text]
+    task = _inflight.get(text)
+    if task is None or task.done():
+        task = asyncio.create_task(_compile_text(text))
+        _inflight[text] = task
+        task.add_done_callback(lambda t, k=text: _inflight.pop(k, None) if _inflight.get(k) is t else None)
+    return await asyncio.shield(task)
+
+
+async def _compile_text(text):
+    """The first usable model starts at once; if it has not answered after
+    HEDGE_S (or gives up), the next usable model starts too. The first valid
+    rule wins. Raises CompileError."""
     if text in _cache:
         return _cache[text]
     deadline = time.monotonic() + COMPILE_BUDGET_S - 0.3
