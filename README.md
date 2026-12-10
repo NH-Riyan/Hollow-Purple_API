@@ -1,13 +1,61 @@
 # Hollow Purple — Night Watch API
 
-Real-time fraud rule engine for the Byte City AI Hackathon (RUET CSE Fest 2K27), Mission 01.
+Real-time fraud rule engine for **Byte City AI Hackathon, Mission 01 (Night Watch)**, RUET CSE Fest 2K27.
+
+The service receives a stream of banking events per simulated night, puts them back in order,
+keeps balances/holds/freezes, turns the risk desk's English rules into exact rules, and returns
+one decision per event.
+
+## Endpoints
+| Method | Path | |
+|---|---|---|
+| GET | `/health` | `{"status":"ok"}` |
+| POST | `/decide` | one event in, one decision out (Problem Statement §7–§8) |
+
+## How it works
+| File | Responsibility |
+|---|---|
+| `app/main.py` | HTTP layer: JSON parsing, `MALFORMED_JSON`, error bodies |
+| `app/validate.py` | Stateless validation → `MISSING_FIELD`, `INVALID_FIELD`, `UNKNOWN_TYPE` |
+| `app/session.py` | Per-night state: seq ordering with a gap timeout, duplicates (`PAYLOAD_MISMATCH`, `STALE_SEQ`), ledger, holds, analyst verdicts, freezes, the 7-step decision pipeline |
+| `app/features.py` | Every fact and feature of the keyword table, computed from the night's history |
+| `app/rules.py` | Rule evaluator: `all`/`any`/`not`, strict operator typing, priority order, stop flag, default |
+| `app/compiler.py` | English rule text → compiled rule with Claude; checked against the keyword table and cached by text |
+
+Key behaviours:
+- Events of one night are processed strictly in `seq` order. A request that arrives early stays open until
+  its turn; a missing seq is given up after `gap_timeout_ms`, and a late copy then gets `409 STALE_SEQ`.
+- A duplicate gets exactly the stored first response.
+- A night is processed by one task at a time (per-night lock), so concurrent requests can never overdraw an account.
+- When several rules match, the strictest decision wins (DECLINE > HOLD > APPROVE); `reason_codes` lists the
+  matched rules' reasons in evaluation order.
 
 ## Run locally
 ```
 pip install -r requirements.txt
+export ANTHROPIC_API_KEY=...        # needed to compile rule texts
 uvicorn app.main:app --port 8000 --workers 1
 ```
-Must run with **one worker**: all night state is kept in memory.
+Run with **one worker**: all state is in memory.
+
+Optional env: `NW_MODEL` (default `claude-opus-5-5`), `NW_EFFORT` (default `low`), `NW_COMPILE_BUDGET_S` (default 6.5).
+
+## Tests
+```
+python tests/test_core.py                      # engine + Night 0, no API key needed
+python tests/compile_check.py                  # real compiler on Night 0 texts (needs key)
+python tests/replay.py https://<deployed-url>  # replay Night 0 against a live service
+```
+
+## Deploy
+Any always-on host. `Dockerfile`, `Procfile` and `render.yaml` are included. Set `ANTHROPIC_API_KEY`.
+
+## Tech stack
+Python 3.12, FastAPI, uvicorn, Anthropic Python SDK, httpx (tests). No database — in-memory state.
 
 ## AI tools used
-- Claude Code (Anthropic) — coding assistant
+- **Claude Code** (Anthropic) — coding assistant used to write this service.
+- **Claude API** (`claude-opus-5-5`) — used at runtime to translate English rule texts into rules.
+
+## Credits
+FastAPI, Starlette, uvicorn, Pydantic, Anthropic Python SDK, httpx — all open-source.
